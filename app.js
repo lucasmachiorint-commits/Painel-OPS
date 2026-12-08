@@ -2388,6 +2388,7 @@ function applyStateMigrations() {
         shrinkageFeedback: 1.5,
         shrinkageNR17: 17.0,
         telasVoz: 1.0,
+        eficienciaTelaAdicionalVoz: 65.0,
         ajusteVoz: 0,
         volumeMensalChat: 3000,
         volAtendidasChat: 2895,
@@ -7573,7 +7574,8 @@ function calcularDimensionamentoPAs(params) {
     }
 
     // Simultaneidade ponderada: 1ª tela = 100%, cada tela adicional aplica eficienciaTelaAdicional (%)
-    const telasBrutas = canal === 'VOZ' ? 1 : Math.max(1, parseFloat(params.telasChat) || 1);
+    const telasInput = params.telas !== undefined ? params.telas : params.telasChat;
+    const telasBrutas = Math.max(1, parseFloat(telasInput) || 1);
     const eficienciaTelaAdicional = (params.eficienciaTelaAdicional !== undefined && params.eficienciaTelaAdicional !== null && !isNaN(params.eficienciaTelaAdicional))
         ? Math.min(100, Math.max(1, parseFloat(params.eficienciaTelaAdicional)))
         : 65.0;
@@ -7651,8 +7653,8 @@ function calcSizingN1Voz(p) {
         tma: p.tmaVoz,
         targetWait: p.tmeMax,
         targetSL: p.slaMeta,
-        telasChat: 1,
-        eficienciaTelaAdicional: 100,
+        telas: p.telasVoz !== undefined ? p.telasVoz : 1.0,
+        eficienciaTelaAdicional: p.eficienciaTelaAdicionalVoz !== undefined ? p.eficienciaTelaAdicionalVoz : 65.0,
         shrinkageNR17: p.shrinkageNR17,
         shrinkageLanche: p.shrinkageLanche,
         shrinkageTreinamento: p.shrinkageTreinamento,
@@ -8138,6 +8140,7 @@ function resetSizingDefaults() {
         shrinkageFeedback: 1.5,
         shrinkageNR17: 17.0,
         telasVoz: 1.0,
+        eficienciaTelaAdicionalVoz: 65.0,
         ajusteVoz: 0,
         volumeMensalChat: 3000,
         volAtendidasChat: 2895,
@@ -8227,7 +8230,8 @@ function recalcSizing(fromInputs = true) {
         p.nsMinimo = Math.min(100, Math.max(1, getNum('input-sizing-ns-minimo', p.nsMinimo || 60)));
         p.tmeMax = Math.max(1, getNum('input-sizing-tme-max', p.tmeMax || 20));
         p.abandonoMax = Math.min(100, Math.max(0, getNum('input-sizing-abandono-max', p.abandonoMax || 3.5)));
-        p.telasVoz = Math.max(0.1, getNum('input-sizing-telas-voz', p.telasVoz || 1.0));
+        p.telasVoz = Math.max(1, getNum('input-sizing-telas-voz', p.telasVoz || 1.0));
+        p.eficienciaTelaAdicionalVoz = Math.min(100, Math.max(1, getNum('input-sizing-eficiencia-tela-voz', (p.eficienciaTelaAdicionalVoz !== undefined && p.eficienciaTelaAdicionalVoz !== null) ? p.eficienciaTelaAdicionalVoz : 65.0)));
         p.dmmPercent = Math.min(100, Math.max(0.01, getNum('input-sizing-dmm', p.dmmPercent || 5.62)));
         p.hmmPercent = Math.min(100, Math.max(0.01, getNum('input-sizing-hmm', p.hmmPercent || 9.7)));
         p.shrinkageLanche = Math.min(99, Math.max(0, getNum('input-sizing-shrink-lanche', p.shrinkageLanche || 10.5)));
@@ -8379,7 +8383,9 @@ function recalcSizing(fromInputs = true) {
     const elPasVoz = document.getElementById('widget-sizing-pas-voz');
     const elSubVoz = document.getElementById('widget-sizing-sub-voz');
     if (elPasVoz) elPasVoz.textContent = resVoz.paContratada;
-    if (elSubVoz) elSubVoz.textContent = `${resVoz.m} agentes logados (HMM: ${resVoz.volHMM} cham/h)`;
+    if (elSubVoz) elSubVoz.textContent = `${resVoz.m} agentes (${resVoz.telasBrutas} ${resVoz.telasBrutas > 1 ? 'telas' : 'tela'} • ${resVoz.capacidadeRealTelas.toFixed(2).replace('.', ',')}x real • HMM: ${resVoz.volHMM})`;
+    const elCapRealVozBadge = document.getElementById('badge-sizing-cap-real-voz');
+    if (elCapRealVozBadge) elCapRealVozBadge.textContent = `(${resVoz.capacidadeRealTelas.toFixed(2).replace('.', ',')}x real)`;
     
     const elPasChat = document.getElementById('widget-sizing-pas-chat');
     const elSubChat = document.getElementById('widget-sizing-sub-chat');
@@ -8949,6 +8955,7 @@ function renderSizingView() {
     setVal('input-sizing-tme-max', p.tmeMax);
     setVal('input-sizing-abandono-max', p.abandonoMax);
     setVal('input-sizing-telas-voz', p.telasVoz !== undefined ? p.telasVoz : 1.0);
+    setVal('input-sizing-eficiencia-tela-voz', p.eficienciaTelaAdicionalVoz !== undefined ? p.eficienciaTelaAdicionalVoz : 65);
     setVal('input-sizing-dmm', p.dmmPercent);
     setVal('input-sizing-hmm', p.hmmPercent);
     setVal('input-sizing-shrink-lanche', p.shrinkageLanche);
