@@ -5884,6 +5884,18 @@ body.light-theme .diag-matriz-cell-ytd.critico {
                                     </div>
                                 </div>
 
+                                <!-- Row 6b: Eficiência Tela Adicional (% editável) -->
+                                <div class="sizing-sheet-row row-indented">
+                                    <span class="sheet-label font-italic text-muted">
+                                        Eficiência Tela Adic.
+                                        <span id="badge-sizing-cap-real-chat" style="font-style: normal; font-size: 0.72rem; font-weight: 700; color: var(--color-primary); margin-left: 0.25rem;">(1,00x real)</span>
+                                    </span>
+                                    <div class="sheet-cell cell-peach">
+                                        <input type="number" id="input-sizing-eficiencia-tela-chat" min="1" max="100" step="1" value="65" class="sizing-cell-input font-bold" inputmode="decimal">
+                                        <span class="sheet-unit">%</span>
+                                    </div>
+                                </div>
+
                                 <!-- Row 7: TMA Mês -->
                                 <div class="sizing-sheet-row">
                                     <span class="sheet-label">TMA Mês</span>
@@ -10535,6 +10547,9 @@ function applyStateMigrations() {
         abandonoMaxChat: 3.5,
         telasSimultaneas: 1.0,
         telasChat: 1.0,
+        eficienciaTelaAdicional: 65.0,
+        turnosPorPA: 2,
+        diasUteisErlang: 21,
         dmmPercentChat: 5.62,
         hmmPercentChat: 9.7,
         shrinkageLancheChat: 10.5,
@@ -15650,180 +15665,176 @@ function erlangCServiceLevel(m, A, targetWait, tma) {
 function findMinAgentsErlangC(A, targetSL, targetWait, tma) {
     if (A <= 0) return 0;
     const target = (targetSL || 80) / 100.0;
-    const minM = Math.max(1, Math.ceil(A));
-    const maxM = Math.max(minM + 150, Math.ceil(A * 3) + 20);
-    
-    for (let m = minM; m <= maxM; m++) {
+    let m = Math.max(1, Math.ceil(A));
+    // Garante estabilidade da fila (m > A)
+    if (m <= A) m += 1;
+
+    const maxIteracoes = 10000;
+    for (let i = 0; i < maxIteracoes; i++) {
         const sl = erlangCServiceLevel(m, A, targetWait, tma);
         if (sl >= target) {
             return m;
         }
+        m++;
     }
-    return maxM;
+    return m;
+}
+
+// MOTOR UNIFICADO DE DIMENSIONAMENTO DE PAs (VOZ E CHAT - ERLANG C + EFICIÊNCIA DE TELAS)
+function calcularDimensionamentoPAs(params) {
+    const canal = params.canal === 'CHAT' ? 'CHAT' : 'VOZ';
+    const volBase = Math.max(0, parseFloat(params.volBase) || 0);
+    const aumentoPctChamadas = parseFloat(params.aumentoPctChamadas) || 0;
+    const aumentoFactor = 1.0 + (aumentoPctChamadas / 100.0);
+    const volEfetivo = Math.round(volBase * aumentoFactor);
+
+    const abandonoMax = parseFloat(params.abandonoMax) || 3.5;
+    let volAtendidas;
+    if (params.volAtendidasManual !== undefined && params.volAtendidasManual !== null && !isNaN(params.volAtendidasManual) && params.volAtendidasManual >= 0) {
+        volAtendidas = Math.round(parseFloat(params.volAtendidasManual));
+    } else {
+        volAtendidas = Math.round(volEfetivo * (1.0 - (abandonoMax / 100.0)));
+    }
+
+    const dmmPct = (parseFloat(params.dmmPercent) || 5.62) / 100.0;
+    const hmmPct = (parseFloat(params.hmmPercent) || 9.70) / 100.0;
+    const rawVolDMM = volEfetivo * dmmPct;
+    const volDMM = Math.floor(rawVolDMM);
+    const rawVolHMM = rawVolDMM * hmmPct;
+    const volHMM = Math.round(rawVolHMM);
+
+    const tma = Math.max(1, parseFloat(params.tma) || 480);
+    const lambda = rawVolHMM / 3600.0;
+    const A = lambda * tma;
+    const erlang = Math.round(A);
+
+    const targetSL = parseFloat(params.targetSL) || 80;
+    const targetWait = parseFloat(params.targetWait) || 20;
+
+    let m = 0;
+    let achievedSL = 1.0;
+    let pw = 0.0;
+
+    if (rawVolHMM > 0 && A > 0) {
+        m = findMinAgentsErlangC(A, targetSL, targetWait, tma);
+        achievedSL = erlangCServiceLevel(m, A, targetWait, tma);
+        pw = erlangCPw(m, A);
+    }
+
+    // Simultaneidade ponderada: 1ª tela = 100%, cada tela adicional aplica eficienciaTelaAdicional (%)
+    const telasBrutas = canal === 'VOZ' ? 1 : Math.max(1, parseFloat(params.telasChat) || 1);
+    const eficienciaTelaAdicional = (params.eficienciaTelaAdicional !== undefined && params.eficienciaTelaAdicional !== null && !isNaN(params.eficienciaTelaAdicional))
+        ? Math.min(100, Math.max(1, parseFloat(params.eficienciaTelaAdicional)))
+        : 65.0;
+    const capacidadeRealTelas = telasBrutas > 1
+        ? 1 + (telasBrutas - 1) * (eficienciaTelaAdicional / 100.0)
+        : 1;
+
+    const sLanche = parseFloat(params.shrinkageLanche) || 10.5;
+    const sTreino = parseFloat(params.shrinkageTreinamento) || 4.0;
+    const sFb = parseFloat(params.shrinkageFeedback) || 1.5;
+    const sNR17 = parseFloat(params.shrinkageNR17) || 17.0;
+    const totalShrinkPct = sLanche + sTreino + sFb + sNR17;
+    const dispEfetiva = Math.max(0.01, 1.0 - (sNR17 / 100.0));
+
+    const pas = dispEfetiva > 0 ? Math.ceil((m / capacidadeRealTelas) / dispEfetiva) : 0;
+    const ajuste = parseFloat(params.ajusteManualPA) || 0;
+    const paContratada = Math.max(0, pas + ajuste);
+
+    const turnosPorPA = Math.max(1, parseFloat(params.turnosPorPA) || 2);
+    const diasUteis = Math.max(1, parseFloat(params.diasUteis) || 21);
+    const totalPosicoesDia = paContratada * turnosPorPA * diasUteis;
+    const chamadasPorOperadorDia = totalPosicoesDia > 0 ? Number((volAtendidas / totalPosicoesDia).toFixed(2)) : 0;
+    const chamadasOp = Math.round(chamadasPorOperadorDia);
+
+    return {
+        volBase,
+        volEfetivo,
+        volAtendidas,
+        dmmPct: dmmPct * 100,
+        hmmPct: hmmPct * 100,
+        rawVolDMM,
+        rawVolHMM,
+        volDMM,
+        volHMM,
+        erlang,
+        lambda,
+        A,
+        m,
+        agentesLogadosSlots: m,
+        telas: Number(capacidadeRealTelas.toFixed(2)),
+        telasBrutas,
+        eficienciaTelaAdicional,
+        capacidadeRealTelas: Number(capacidadeRealTelas.toFixed(2)),
+        achievedSL: achievedSL * 100,
+        slaAtingidoPct: Number((achievedSL * 100).toFixed(2)),
+        pw: pw * 100,
+        probabilidadeEsperaPct: Number((pw * 100).toFixed(2)),
+        sLanche,
+        sTreino,
+        sFb,
+        sNR17,
+        totalShrinkPct,
+        totalShrinkPctInformativo: Number(totalShrinkPct.toFixed(2)),
+        dispEfetiva: dispEfetiva * 100,
+        dispEfetivaPct: Number((dispEfetiva * 100).toFixed(2)),
+        pas,
+        pasNecessarias: pas,
+        ajuste,
+        paContratada,
+        chamadasOp,
+        chamadasPorOperadorDia
+    };
 }
 
 // MOTOR 1: N1 VOZ
 function calcSizingN1Voz(p) {
-    const aumentoFactor = 1.0 + ((parseFloat(p.aumentoPctChamadas) || 0) / 100.0);
-    const volBase = Math.max(0, parseFloat(p.volumeMensalVoz) || 0);
-    const volEfetivo = Math.round(volBase * aumentoFactor);
-    
-    const abandonoMax = parseFloat(p.abandonoMax) || 3.5;
-    let volAtendidas;
-    if (p.volAtendidas !== undefined && p.volAtendidas !== null && !isNaN(p.volAtendidas) && p.volAtendidas >= 0) {
-        volAtendidas = Math.round(parseFloat(p.volAtendidas));
-    } else {
-        volAtendidas = Math.round(volEfetivo * (1.0 - (abandonoMax / 100.0)));
-    }
-    
-    const dmmPct = (parseFloat(p.dmmPercent) || 5.62) / 100.0;
-    const hmmPct = (parseFloat(p.hmmPercent) || 9.70) / 100.0;
-    const rawVolDMM = volEfetivo * dmmPct;
-    const volDMM = Math.floor(rawVolDMM);
-    const rawVolHMM = rawVolDMM * hmmPct;
-    const volHMM = Math.round(rawVolHMM);
-    
-    const tma = Math.max(1, parseFloat(p.tmaVoz) || 480);
-    const lambda = rawVolHMM / 3600.0;
-    const A = lambda * tma;
-    const erlang = Math.round(A);
-    
-    const targetSL = parseFloat(p.slaMeta) || 80;
-    const targetWait = parseFloat(p.tmeMax) || 20;
-    
-    let m = 0;
-    let achievedSL = 1.0;
-    let pw = 0.0;
-    
-    if (rawVolHMM > 0 && A > 0) {
-        m = findMinAgentsErlangC(A, targetSL, targetWait, tma);
-        achievedSL = erlangCServiceLevel(m, A, targetWait, tma);
-        pw = erlangCPw(m, A);
-    }
-    
-    const sLanche = parseFloat(p.shrinkageLanche) || 10.5;
-    const sTreino = parseFloat(p.shrinkageTreinamento) || 4.0;
-    const sFb = parseFloat(p.shrinkageFeedback) || 1.5;
-    const sNR17 = parseFloat(p.shrinkageNR17) || 17.0;
-    const totalShrinkPct = sLanche + sTreino + sFb + sNR17;
-    // Planilha original: divisor de PA's utiliza APENAS NR17: (1 - SOMA(B16))
-    const dispEfetiva = Math.max(0.01, 1.0 - (sNR17 / 100.0));
-    
-    const telas = Math.max(0.1, parseFloat(p.telasVoz !== undefined ? p.telasVoz : 1.0) || 1.0);
-    const pas = Math.ceil((m / telas) / dispEfetiva);
-    const ajuste = parseFloat(p.ajusteVoz) || 0;
-    const paContratada = Math.max(0, pas + ajuste);
-    // Planilha original: =(VolAtendidas / (PA_CONTRATADA * 2)) / 21
-    const chamadasOp = paContratada > 0 ? Math.round(volAtendidas / (paContratada * 2) / 21) : 0;
-    
-    return {
-        volBase,
-        volEfetivo,
-        volAtendidas,
-        dmmPct: dmmPct * 100,
-        hmmPct: hmmPct * 100,
-        volDMM,
-        volHMM,
-        erlang,
-        lambda,
-        A,
-        m,
-        telas,
-        achievedSL: achievedSL * 100,
-        pw: pw * 100,
-        sLanche,
-        sTreino,
-        sFb,
-        sNR17,
-        totalShrinkPct,
-        dispEfetiva: dispEfetiva * 100,
-        pas,
-        ajuste,
-        paContratada,
-        chamadasOp
-    };
+    return calcularDimensionamentoPAs({
+        canal: 'VOZ',
+        volBase: p.volumeMensalVoz,
+        aumentoPctChamadas: p.aumentoPctChamadas,
+        volAtendidasManual: p.volAtendidas,
+        abandonoMax: p.abandonoMax,
+        dmmPercent: p.dmmPercent,
+        hmmPercent: p.hmmPercent,
+        tma: p.tmaVoz,
+        targetWait: p.tmeMax,
+        targetSL: p.slaMeta,
+        telasChat: 1,
+        eficienciaTelaAdicional: 100,
+        shrinkageNR17: p.shrinkageNR17,
+        shrinkageLanche: p.shrinkageLanche,
+        shrinkageTreinamento: p.shrinkageTreinamento,
+        shrinkageFeedback: p.shrinkageFeedback,
+        ajusteManualPA: p.ajusteVoz,
+        turnosPorPA: p.turnosPorPA || 2,
+        diasUteis: p.diasUteisErlang || 21
+    });
 }
 
 // MOTOR 2: N1 CHAT
 function calcSizingN1Chat(p) {
-    const aumentoFactor = 1.0 + ((parseFloat(p.aumentoPctChamadas) || 0) / 100.0);
-    const volBase = Math.max(0, parseFloat(p.volumeMensalChat) || 0);
-    const volEfetivo = Math.round(volBase * aumentoFactor);
-    
-    const abandonoMax = parseFloat(p.abandonoMaxChat !== undefined ? p.abandonoMaxChat : p.abandonoMax) || 3.5;
-    let volAtendidas;
-    if (p.volAtendidasChat !== undefined && p.volAtendidasChat !== null && !isNaN(p.volAtendidasChat) && p.volAtendidasChat >= 0) {
-        volAtendidas = Math.round(parseFloat(p.volAtendidasChat));
-    } else {
-        volAtendidas = Math.round(volEfetivo * (1.0 - (abandonoMax / 100.0)));
-    }
-    
-    const dmmPct = (parseFloat(p.dmmPercentChat !== undefined ? p.dmmPercentChat : p.dmmPercent) || 5.62) / 100.0;
-    const hmmPct = (parseFloat(p.hmmPercentChat !== undefined ? p.hmmPercentChat : p.hmmPercent) || 9.70) / 100.0;
-    const rawVolDMM = volEfetivo * dmmPct;
-    const volDMM = Math.floor(rawVolDMM);
-    const rawVolHMM = rawVolDMM * hmmPct;
-    const volHMM = Math.round(rawVolHMM);
-    
-    const tma = Math.max(1, parseFloat(p.tmaChat) || 480);
-    const lambda = rawVolHMM / 3600.0;
-    const A = lambda * tma;
-    const erlang = Math.round(A);
-    
-    const targetSL = parseFloat(p.slaMetaChat !== undefined ? p.slaMetaChat : p.slaMeta) || 80;
-    const targetWait = parseFloat(p.tmeMaxChat !== undefined ? p.tmeMaxChat : p.tmeMax) || 20;
-    
-    let m = 0;
-    let achievedSL = 1.0;
-    let pw = 0.0;
-    
-    if (rawVolHMM > 0 && A > 0) {
-        m = findMinAgentsErlangC(A, targetSL, targetWait, tma);
-        achievedSL = erlangCServiceLevel(m, A, targetWait, tma);
-        pw = erlangCPw(m, A);
-    }
-    
-    const telas = Math.max(0.1, parseFloat(p.telasChat !== undefined ? p.telasChat : (p.telasSimultaneas || 1.0)) || 1.0);
-    const sLanche = parseFloat(p.shrinkageLancheChat !== undefined ? p.shrinkageLancheChat : p.shrinkageLanche) || 10.5;
-    const sTreino = parseFloat(p.shrinkageTreinamentoChat !== undefined ? p.shrinkageTreinamentoChat : p.shrinkageTreinamento) || 4.0;
-    const sFb = parseFloat(p.shrinkageFeedbackChat !== undefined ? p.shrinkageFeedbackChat : p.shrinkageFeedback) || 1.5;
-    const sNR17 = parseFloat(p.shrinkageNR17Chat !== undefined ? p.shrinkageNR17Chat : p.shrinkageNR17) || 17.0;
-    const totalShrinkPct = sLanche + sTreino + sFb + sNR17;
-    // Planilha original: divisor de PA's utiliza APENAS NR17: (1 - SOMA(B16))
-    const dispEfetiva = Math.max(0.01, 1.0 - (sNR17 / 100.0));
-    
-    const pas = Math.ceil((m / telas) / dispEfetiva);
-    const ajuste = parseFloat(p.ajusteChat) || 0;
-    const paContratada = Math.max(0, pas + ajuste);
-    // Planilha original: =(VolAtendidas / (PA_CONTRATADA * 2)) / 21
-    const chamadasOp = paContratada > 0 ? Math.round(volAtendidas / (paContratada * 2) / 21) : 0;
-    
-    return {
-        volBase,
-        volEfetivo,
-        volAtendidas,
-        dmmPct: dmmPct * 100,
-        hmmPct: hmmPct * 100,
-        volDMM,
-        volHMM,
-        erlang,
-        lambda,
-        A,
-        m,
-        telas,
-        achievedSL: achievedSL * 100,
-        pw: pw * 100,
-        sLanche,
-        sTreino,
-        sFb,
-        sNR17,
-        totalShrinkPct,
-        dispEfetiva: dispEfetiva * 100,
-        pas,
-        ajuste,
-        paContratada,
-        chamadasOp
-    };
+    return calcularDimensionamentoPAs({
+        canal: 'CHAT',
+        volBase: p.volumeMensalChat,
+        aumentoPctChamadas: p.aumentoPctChamadas,
+        volAtendidasManual: p.volAtendidasChat,
+        abandonoMax: p.abandonoMaxChat !== undefined ? p.abandonoMaxChat : p.abandonoMax,
+        dmmPercent: p.dmmPercentChat !== undefined ? p.dmmPercentChat : p.dmmPercent,
+        hmmPercent: p.hmmPercentChat !== undefined ? p.hmmPercentChat : p.hmmPercent,
+        tma: p.tmaChat,
+        targetWait: p.tmeMaxChat !== undefined ? p.tmeMaxChat : p.tmeMax,
+        targetSL: p.slaMetaChat !== undefined ? p.slaMetaChat : p.slaMeta,
+        telasChat: p.telasChat !== undefined ? p.telasChat : (p.telasSimultaneas || 1.0),
+        eficienciaTelaAdicional: p.eficienciaTelaAdicional !== undefined ? p.eficienciaTelaAdicional : 65.0,
+        shrinkageNR17: p.shrinkageNR17Chat !== undefined ? p.shrinkageNR17Chat : p.shrinkageNR17,
+        shrinkageLanche: p.shrinkageLancheChat !== undefined ? p.shrinkageLancheChat : p.shrinkageLanche,
+        shrinkageTreinamento: p.shrinkageTreinamentoChat !== undefined ? p.shrinkageTreinamentoChat : p.shrinkageTreinamento,
+        shrinkageFeedback: p.shrinkageFeedbackChat !== undefined ? p.shrinkageFeedbackChat : p.shrinkageFeedback,
+        ajusteManualPA: p.ajusteChat,
+        turnosPorPA: p.turnosPorPA || 2,
+        diasUteis: p.diasUteisErlang || 21
+    });
 }
 
 // MOTOR 3: N2 BACKOFFICE (OFFLINE)
@@ -16286,6 +16297,9 @@ function resetSizingDefaults() {
         abandonoMaxChat: 3.5,
         telasSimultaneas: 1.0,
         telasChat: 1.0,
+        eficienciaTelaAdicional: 65.0,
+        turnosPorPA: 2,
+        diasUteisErlang: 21,
         dmmPercentChat: 5.62,
         hmmPercentChat: 9.7,
         shrinkageLancheChat: 10.5,
@@ -16387,8 +16401,9 @@ function recalcSizing(fromInputs = true) {
         p.nsMinimoChat = Math.min(100, Math.max(1, getNum('input-sizing-ns-minimo-chat', p.nsMinimoChat || 60)));
         p.tmeMaxChat = Math.max(1, getNum('input-sizing-tme-max-chat', p.tmeMaxChat || 20));
         p.abandonoMaxChat = Math.min(100, Math.max(0, getNum('input-sizing-abandono-max-chat', p.abandonoMaxChat || 3.5)));
-        p.telasChat = Math.max(0.1, getNum('input-sizing-telas-chat', (p.telasChat !== undefined && p.telasChat !== null) ? p.telasChat : (p.telasSimultaneas || 1.0)));
+        p.telasChat = Math.max(1, getNum('input-sizing-telas-chat', (p.telasChat !== undefined && p.telasChat !== null) ? p.telasChat : (p.telasSimultaneas || 1.0)));
         p.telasSimultaneas = p.telasChat;
+        p.eficienciaTelaAdicional = Math.min(100, Math.max(1, getNum('input-sizing-eficiencia-tela-chat', (p.eficienciaTelaAdicional !== undefined && p.eficienciaTelaAdicional !== null) ? p.eficienciaTelaAdicional : 65.0)));
         p.dmmPercentChat = Math.min(100, Math.max(0.01, getNum('input-sizing-dmm-chat', p.dmmPercentChat || 5.62)));
         p.hmmPercentChat = Math.min(100, Math.max(0.01, getNum('input-sizing-hmm-chat', p.hmmPercentChat || 9.7)));
         p.shrinkageLancheChat = Math.min(99, Math.max(0, getNum('input-sizing-shrink-lanche-chat', p.shrinkageLancheChat || 10.5)));
@@ -16518,7 +16533,9 @@ function recalcSizing(fromInputs = true) {
     const elPasChat = document.getElementById('widget-sizing-pas-chat');
     const elSubChat = document.getElementById('widget-sizing-sub-chat');
     if (elPasChat) elPasChat.textContent = resChat.paContratada;
-    if (elSubChat) elSubChat.textContent = `${resChat.m} agentes (${p.telasSimultaneas || 1} telas simul.)`;
+    if (elSubChat) elSubChat.textContent = `${resChat.m} agentes (${resChat.telasBrutas} telas • ${resChat.capacidadeRealTelas.toFixed(2).replace('.', ',')}x real)`;
+    const elCapRealBadge = document.getElementById('badge-sizing-cap-real-chat');
+    if (elCapRealBadge) elCapRealBadge.textContent = `(${resChat.capacidadeRealTelas.toFixed(2).replace('.', ',')}x real)`;
     
     const elPasBO = document.getElementById('widget-sizing-pas-bo');
     const elSubBO = document.getElementById('widget-sizing-sub-bo');
@@ -17098,6 +17115,7 @@ function renderSizingView() {
     setVal('input-sizing-tme-max-chat', p.tmeMaxChat);
     setVal('input-sizing-abandono-max-chat', p.abandonoMaxChat);
     setVal('input-sizing-telas-chat', p.telasSimultaneas);
+    setVal('input-sizing-eficiencia-tela-chat', p.eficienciaTelaAdicional !== undefined ? p.eficienciaTelaAdicional : 65);
     setVal('input-sizing-dmm-chat', p.dmmPercentChat);
     setVal('input-sizing-hmm-chat', p.hmmPercentChat);
     setVal('input-sizing-shrink-lanche-chat', p.shrinkageLancheChat);
